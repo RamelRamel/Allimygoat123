@@ -706,6 +706,37 @@ async function startServer() {
     });
   });
 
+  // Lightweight OAuth mode & Firebase console metadata (for synchronous popup launch)
+  app.get('/api/auth/oauth/status', (req, res) => {
+    const baseUrl = getAppBaseUrl(req);
+    const firebaseProjectId = getFirebaseConfigProjectId();
+    const googleDirect = Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+    const appleDirect = Boolean(process.env.APPLE_CLIENT_ID?.trim());
+
+    res.json({
+      google: {
+        configured: googleDirect || Boolean(firebaseProjectId),
+        mode: googleDirect ? 'direct' : firebaseProjectId ? 'firebase' : 'unconfigured',
+        callbackUrl: `${baseUrl}/api/auth/oauth/google/callback`,
+      },
+      apple: {
+        configured: appleDirect || Boolean(firebaseProjectId),
+        mode: appleDirect ? 'direct' : firebaseProjectId ? 'firebase' : 'unconfigured',
+        callbackUrl: `${baseUrl}/api/auth/oauth/apple/callback`,
+      },
+      projectId: firebaseProjectId,
+      firebaseSettingsUrl: firebaseProjectId
+        ? `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`
+        : null,
+      firebaseProvidersUrl: firebaseProjectId
+        ? `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/providers`
+        : null,
+      firebaseCallbackUrl: firebaseProjectId
+        ? `https://${firebaseProjectId}.firebaseapp.com/__/auth/handler`
+        : null,
+    });
+  });
+
   // Google & Apple Quick Login OAuth URL / mode builder
   app.get('/api/auth/oauth/:provider/url', (req, res) => {
     const provider = req.params.provider;

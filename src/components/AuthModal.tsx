@@ -1,15 +1,38 @@
 import { useEffect, useRef, useState } from 'react';
-import { Fingerprint, KeyRound, Lock, MailCheck, ShieldCheck, Smartphone, X } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  MailCheck,
+  ShieldCheck,
+  Smartphone,
+  X,
+} from 'lucide-react';
 import { type AuthModalTab, useAuth } from '../context/AuthContext';
 import { signInWithFirebaseProvider } from '../lib/firebaseAuth';
 import type { UserRole } from '../types/civic';
 import { CaptchaField } from './CaptchaField';
 
+interface OAuthStatusMeta {
+  google: { configured: boolean; mode: 'direct' | 'firebase' | 'unconfigured'; callbackUrl: string };
+  apple: { configured: boolean; mode: 'direct' | 'firebase' | 'unconfigured'; callbackUrl: string };
+  projectId: string | null;
+  firebaseSettingsUrl: string | null;
+  firebaseProvidersUrl: string | null;
+  firebaseCallbackUrl: string | null;
+}
+
 interface OAuthSetupInfo {
   provider: 'google' | 'apple';
+  title: string;
   callbackUrl: string;
   requiredEnvVars: string[];
+  firebaseSettingsUrl?: string;
   firebaseProvidersUrl?: string;
+  domainToAuthorize?: string;
   message: string;
 }
 
@@ -46,8 +69,10 @@ export function AuthModal() {
   const [regVerificationCode, setRegVerificationCode] = useState('');
 
   // Quick OAuth state
+  const [oauthStatus, setOauthStatus] = useState<OAuthStatusMeta | null>(null);
   const [oauthSetupInfo, setOauthSetupInfo] = useState<OAuthSetupInfo | null>(null);
   const [oauthBusyProvider, setOauthBusyProvider] = useState<'google' | 'apple' | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const popupPollRef = useRef<number | null>(null);
 
   // CAPTCHA state
@@ -87,12 +112,20 @@ export function AuthModal() {
       setRegVerificationCode('');
       setOauthSetupInfo(null);
       setOauthBusyProvider(null);
+      setCopiedDomain(false);
       clearPopupPoll();
       setCaptchaAnswer('');
       setCaptchaRefreshSignal((n) => n + 1);
       setOtpChallengeId(null);
       setOtpPreviewCode(null);
       setOtpInputCode('');
+
+      fetch('/api/auth/oauth/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: OAuthStatusMeta | null) => {
+          if (data) setOauthStatus(data);
+        })
+        .catch(() => {});
     } else {
       clearPopupPoll();
     }
@@ -184,6 +217,7 @@ export function AuthModal() {
   const handleQuickOAuth = async (provider: 'google' | 'apple') => {
     setErrorMsg(null);
     setOauthSetupInfo(null);
+    setCopiedDomain(false);
     setOauthBusyProvider(provider);
     clearPopupPoll();
 
@@ -195,11 +229,26 @@ export function AuthModal() {
       directCallbackUrl?: string;
       firebaseCallbackUrl?: string;
       firebaseProvidersUrl?: string;
+      firebaseSettingsUrl?: string;
       requiredEnvVars?: string[];
       error?: string;
-    } = {};
+    } = {
+      mode: oauthStatus?.[provider]?.mode === 'firebase' ? 'firebase' : undefined,
+      callbackUrl: oauthStatus?.[provider]?.callbackUrl,
+      firebaseCallbackUrl: oauthStatus?.firebaseCallbackUrl || undefined,
+      firebaseProvidersUrl: oauthStatus?.firebaseProvidersUrl || undefined,
+      firebaseSettingsUrl: oauthStatus?.firebaseSettingsUrl || undefined,
+    };
 
     try {
+      // Launch Firebase popup immediately inside click gesture when mode is already known
+      if (oauthStatus?.[provider]?.mode === 'firebase') {
+        const { idToken, displayName: providerName } = await signInWithFirebaseProvider(provider);
+        await completeFirebaseOAuth(idToken, provider, role, providerName);
+        setOauthBusyProvider(null);
+        return;
+      }
+
       const res = await fetch(
         `/api/auth/oauth/${provider}/url?role=${encodeURIComponent(role)}`
       );
@@ -209,6 +258,7 @@ export function AuthModal() {
         setOauthBusyProvider(null);
         setOauthSetupInfo({
           provider,
+          title: `${provider === 'google' ? 'Google' : 'Apple'} OAuth Setup Required`,
           callbackUrl: serverMeta.callbackUrl || '',
           requiredEnvVars: Array.isArray(serverMeta.requiredEnvVars)
             ? serverMeta.requiredEnvVars
@@ -263,13 +313,45 @@ export function AuthModal() {
         );
         return;
       }
+      if (code === 'auth/unauthorized-domain') {
+        const host = window.location.hostname;
+        const suggestedDomain = host.endsWith('.scf.usercontent.goog')
+          ? 'scf.usercontent.goog'
+          : host;
+        setOauthSetupInfo({
+          provider,
+          title: 'Authorize Preview Domain in Firebase',
+          domainToAuthorize: suggestedDomain,
+          firebaseSettingsUrl:
+            serverMeta.firebaseSettingsUrl || oauthStatus?.firebaseSettingsUrl || undefined,
+          callbackUrl:
+            oauthStatus?.[provider]?.callbackUrl ||
+            serverMeta.directCallbackUrl ||
+            serverMeta.callbackUrl ||
+            '',
+          requiredEnvVars:
+            provider === 'apple'
+              ? ['APPLE_CLIENT_ID']
+              : ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          message: `This preview frame runs on "${host}", which is not yet in your Firebase Authentication Authorized Domains list. Copy "${suggestedDomain}" and add it under Firebase Authentication -> Settings -> Authorized domains (or set direct OAuth secrets in AI Studio Settings -> Secrets).`,
+        });
+        return;
+      }
       if (code === 'auth/operation-not-allowed') {
         setOauthSetupInfo({
           provider,
-          callbackUrl: serverMeta.firebaseCallbackUrl || serverMeta.directCallbackUrl || '',
+          title: `${provider === 'google' ? 'Google' : 'Apple'} Sign-In Setup Required`,
+          callbackUrl:
+            oauthStatus?.firebaseCallbackUrl ||
+            serverMeta.firebaseCallbackUrl ||
+            serverMeta.directCallbackUrl ||
+            '',
           requiredEnvVars:
-            provider === 'apple' ? ['APPLE_CLIENT_ID'] : ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
-          firebaseProvidersUrl: serverMeta.firebaseProvidersUrl,
+            provider === 'apple'
+              ? ['APPLE_CLIENT_ID']
+              : ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          firebaseProvidersUrl:
+            oauthStatus?.firebaseProvidersUrl || serverMeta.firebaseProvidersUrl,
           message:
             provider === 'apple'
               ? 'Apple Sign-In is not enabled in this Firebase project yet. Enable Apple under Firebase Authentication Providers (using your Apple Developer Services ID) or set APPLE_CLIENT_ID in Settings -> Secrets.'
@@ -462,11 +544,9 @@ export function AuthModal() {
           )}
 
           {oauthSetupInfo && (
-            <div className="p-3.5 bg-slate-50 border border-slate-300 text-xs space-y-1.5">
+            <div className="p-3.5 bg-slate-50 border border-slate-300 text-xs space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[#0B1F3A]">
-                  {oauthSetupInfo.provider === 'google' ? 'Google' : 'Apple'} OAuth Setup Required
-                </span>
+                <span className="font-semibold text-[#0B1F3A]">{oauthSetupInfo.title}</span>
                 <button
                   type="button"
                   onClick={() => setOauthSetupInfo(null)}
@@ -476,14 +556,55 @@ export function AuthModal() {
                 </button>
               </div>
               <p className="text-slate-700 leading-relaxed">{oauthSetupInfo.message}</p>
-              {oauthSetupInfo.firebaseProvidersUrl && (
-                <p className="text-slate-600 break-all">
-                  Firebase Providers:{' '}
-                  <span className="font-mono text-[11px] text-[#0B1F3A]">
-                    {oauthSetupInfo.firebaseProvidersUrl}
+
+              {oauthSetupInfo.domainToAuthorize && (
+                <div className="flex items-center justify-between gap-2 p-2 bg-white border border-slate-300 rounded">
+                  <span className="font-mono text-[11px] font-semibold text-[#0B1F3A] break-all">
+                    {oauthSetupInfo.domainToAuthorize}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(oauthSetupInfo.domainToAuthorize || '');
+                      setCopiedDomain(true);
+                      setTimeout(() => setCopiedDomain(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[#0B1F3A] text-white rounded whitespace-nowrap shrink-0"
+                  >
+                    {copiedDomain ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedDomain ? 'Copied' : 'Copy Domain'}
+                  </button>
+                </div>
+              )}
+
+              {oauthSetupInfo.firebaseSettingsUrl && (
+                <p className="text-slate-600">
+                  <a
+                    href={oauthSetupInfo.firebaseSettingsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[#0B1F3A] underline"
+                  >
+                    Open Firebase Authorized Domains Settings
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
                 </p>
               )}
+
+              {oauthSetupInfo.firebaseProvidersUrl && (
+                <p className="text-slate-600">
+                  <a
+                    href={oauthSetupInfo.firebaseProvidersUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[#0B1F3A] underline"
+                  >
+                    Open Firebase Authentication Providers
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </p>
+              )}
+
               {oauthSetupInfo.requiredEnvVars.length > 0 && (
                 <p className="text-slate-600">
                   Direct Secrets Option:{' '}
