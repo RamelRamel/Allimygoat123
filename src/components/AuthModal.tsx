@@ -184,7 +184,7 @@ export function AuthModal() {
             <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-md text-xs">
               {(
                 [
-                  { id: 'signin', label: 'Password' },
+                  { id: 'signin', label: 'Login' },
                   { id: 'register', label: 'Register' },
                   { id: 'otp', label: 'OTP Code' },
                   { id: 'passkey', label: 'Passkey' },
