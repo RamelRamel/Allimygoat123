@@ -1,0 +1,8 @@
+{
+  "name": "KnowYourRep",
+  "description": "Philippine Electoral Candidate Wiki — Verified candidate records, public civic forums, regional favorability statistics, and multi-factor account security.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
