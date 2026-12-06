@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import dotenv from 'dotenv';
 import {
@@ -13,6 +14,7 @@ import { getDb, makeId, saveDb, type StoredUser } from './server/db.js';
 import {
   generateBackupCodes,
   generateBase32Secret,
+  generateCaptchaChallenge,
   generateOtpCode,
   generateQrDataUrl,
   generateTotpUri,
@@ -110,7 +112,7 @@ function toUserProfileView(user: StoredUser, currentSessionId: string): UserProf
 
 function createUserSession(
   user: StoredUser,
-  authMethod: 'password' | 'password+2fa' | 'otp' | 'passkey',
+  authMethod: 'password' | 'password+2fa' | 'otp' | 'passkey' | 'google' | 'apple',
   mfaVerified: boolean
 ): { token: string; sessionId: string } {
   const db = getDb();
@@ -175,6 +177,46 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
+function getAuthenticatedUser(req: Request): StoredUser | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const rawToken = header.slice('Bearer '.length).trim();
+  const payload = verifySignedToken(rawToken);
+  if (!payload || payload.purpose !== 'session') return null;
+  const db = getDb();
+  const session = db.sessions.find((s) => s.id === payload.sid && s.userId === payload.uid);
+  if (!session || session.expiresAt <= Date.now()) return null;
+  return db.users.find((u) => u.id === payload.uid) || null;
+}
+
+function verifyAndConsumeCaptcha(
+  captchaId: unknown,
+  captchaAnswer: unknown
+): { ok: true } | { ok: false; error: string } {
+  if (typeof captchaId !== 'string' || !captchaId.trim() || typeof captchaAnswer !== 'string' || !captchaAnswer.trim()) {
+    return { ok: false, error: 'Please complete the CAPTCHA security check.' };
+  }
+
+  const db = getDb();
+  const now = Date.now();
+  const record = db.captchaChallenges.find((c) => c.id === captchaId.trim());
+  db.captchaChallenges = db.captchaChallenges.filter(
+    (c) => c.id !== captchaId.trim() && c.expiresAt > now
+  );
+  saveDb();
+
+  if (!record || record.expiresAt <= now) {
+    return { ok: false, error: 'CAPTCHA challenge expired. Please enter the new security code.' };
+  }
+
+  const normalized = captchaAnswer.trim().toUpperCase().replace(/\s+/g, '');
+  if (!verifyHashedTokenValue(normalized, record.salt, record.hash)) {
+    return { ok: false, error: 'Incorrect CAPTCHA code. Please try the refreshed security image.' };
+  }
+
+  return { ok: true };
+}
+
 function getWebAuthnContext(req: Request): { rpID: string; expectedOrigins: string[] } {
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
   const forwardedHost =
@@ -221,10 +263,170 @@ function getWebAuthnContext(req: Request): { rpID: string; expectedOrigins: stri
   return { rpID, expectedOrigins: Array.from(origins) };
 }
 
+function getAppBaseUrl(req: Request): string {
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL') {
+    try {
+      return new URL(envUrl).origin;
+    } catch {
+      // fall through
+    }
+  }
+  const forwardedHost =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+  const host = forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host : `localhost:${PORT}`);
+  const proto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : req.protocol || 'http';
+  return `${proto}://${host}`;
+}
+
+async function verifyAppleIdToken(
+  idToken: string,
+  expectedNonce: string,
+  expectedClientId: string
+): Promise<{ email: string; emailVerified: boolean; sub: string }> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('Invalid Apple ID token format.');
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    kid?: string;
+    alg?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Apple ID token algorithm.');
+  }
+
+  const jwksRes = await fetch('https://appleid.apple.com/auth/keys');
+  if (!jwksRes.ok) throw new Error('Unable to fetch Apple verification keys.');
+  const jwks = (await jwksRes.json()) as { keys?: Array<Record<string, unknown> & { kid?: string }> };
+  const jwk = jwks.keys?.find((k) => k.kid === header.kid);
+  if (!jwk) throw new Error('Matching Apple signing key not found.');
+
+  const publicKey = crypto.createPublicKey({ key: jwk as unknown as crypto.JsonWebKey, format: 'jwk' });
+  const verified = crypto.verify(
+    'RSA-SHA256',
+    Buffer.from(`${headerB64}.${payloadB64}`),
+    publicKey,
+    Buffer.from(sigB64, 'base64url')
+  );
+  if (!verified) throw new Error('Invalid Apple ID token signature.');
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    iss?: string;
+    aud?: string;
+    exp?: number;
+    nonce?: string;
+    email?: string;
+    email_verified?: boolean | string;
+    sub?: string;
+  };
+
+  if (payload.iss !== 'https://appleid.apple.com') throw new Error('Invalid Apple token issuer.');
+  if (payload.aud !== expectedClientId) throw new Error('Invalid Apple token audience.');
+  if (typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) {
+    throw new Error('Expired Apple ID token.');
+  }
+  if (payload.nonce && payload.nonce !== expectedNonce) {
+    throw new Error('Apple token nonce mismatch.');
+  }
+  if (!payload.email) throw new Error('Apple account did not share an email address.');
+
+  return {
+    email: payload.email.toLowerCase(),
+    emailVerified: payload.email_verified === true || payload.email_verified === 'true',
+    sub: payload.sub || '',
+  };
+}
+
+function findOrCreateOAuthUser(
+  email: string,
+  displayName: string,
+  provider: 'google' | 'apple',
+  role: UserRole
+): StoredUser {
+  const db = getDb();
+  const normalizedEmail = email.trim().toLowerCase();
+  const existing = db.users.find((u) => u.email === normalizedEmail);
+  if (existing) {
+    existing.emailVerified = true;
+    recordSecurityEvent(
+      existing,
+      `Sign In (${provider === 'google' ? 'Google' : 'Apple'})`,
+      `Authenticated via ${provider} OAuth`,
+      provider
+    );
+    saveDb();
+    return existing;
+  }
+
+  const userId = makeId('usr');
+  const handleSuffix = userId.slice(-4).toUpperCase();
+  const chosenRole: UserRole = role === 'gatherer' ? 'gatherer' : 'citizen';
+
+  const newUser: StoredUser = {
+    id: userId,
+    email: normalizedEmail,
+    emailVerified: true,
+    authProvider: provider,
+    displayName: displayName.trim().slice(0, 60) || normalizedEmail.split('@')[0],
+    civicHandle: `Civic-${handleSuffix}`,
+    role: chosenRole,
+    passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+    totpEnabled: false,
+    totpSecret: null,
+    pendingTotpSecret: null,
+    backupCodes: [],
+    passkeys: [],
+    privacy: {
+      usePseudonymousHandleInForums: false,
+      hideEmailFromDirectory: true,
+      showGathererCredential: chosenRole === 'gatherer',
+    },
+    securityEvents: [],
+    createdAt: new Date().toISOString(),
+  };
+
+  recordSecurityEvent(
+    newUser,
+    'Account Created (OAuth)',
+    `Registered verified ${provider} account as ${chosenRole}`,
+    provider
+  );
+  db.users.push(newUser);
+  saveDb();
+  return newUser;
+}
+
+function renderOAuthCallbackHtml(messagePayload: Record<string, unknown>, titleText: string): string {
+  const safeJson = JSON.stringify(messagePayload).replace(/</g, '\\u003c');
+  const safeTitle = titleText.replace(/[<>&"]/g, '');
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>${safeTitle}</title></head>
+  <body style="font-family:sans-serif;padding:24px;color:#0B1F3A;">
+    <p>${safeTitle}. Returning to KnowYourRep...</p>
+    <script>
+      (function() {
+        var payload = ${safeJson};
+        if (window.opener) {
+          window.opener.postMessage(payload, '*');
+          window.close();
+        }
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+  app.use(express.urlencoded({ extended: false }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -248,9 +450,58 @@ async function startServer() {
     });
   });
 
-  // Register account
-  app.post('/api/auth/register', (req, res) => {
-    const { email, password, displayName, role } = req.body ?? {};
+  // Issue single-use visual CAPTCHA challenge
+  app.get('/api/auth/captcha', (_req, res) => {
+    const db = getDb();
+    const now = Date.now();
+    const { code, svgMarkup } = generateCaptchaChallenge();
+    const { salt, hash } = hashTokenValue(code);
+    const captchaId = makeId('cap');
+
+    db.captchaChallenges = db.captchaChallenges
+      .filter((c) => c.expiresAt > now)
+      .slice(-150);
+    db.captchaChallenges.push({
+      id: captchaId,
+      salt,
+      hash,
+      svgMarkup,
+      expiresAt: now + 5 * 60 * 1000,
+    });
+    saveDb();
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({
+      captchaId,
+      imageUrl: `/api/auth/captcha/${captchaId}/image`,
+      expiresInSeconds: 300,
+    });
+  });
+
+  // Serve CAPTCHA SVG image without leaking answer in JSON
+  app.get('/api/auth/captcha/:id/image', (req, res) => {
+    const db = getDb();
+    const record = db.captchaChallenges.find(
+      (c) => c.id === req.params.id && c.expiresAt > Date.now()
+    );
+    if (!record) {
+      res.status(404).type('text/plain').send('CAPTCHA challenge not found or expired.');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(record.svgMarkup);
+  });
+
+  // Step 1 of Registration: Validate fields + CAPTCHA & send email verification code before creating account
+  app.post('/api/auth/register/request-verification', (req, res) => {
+    const { email, password, displayName, role, captchaId, captchaAnswer } = req.body ?? {};
+    const captchaCheck = verifyAndConsumeCaptcha(captchaId, captchaAnswer);
+    if (!captchaCheck.ok) {
+      res.status(400).json({ error: captchaCheck.error });
+      return;
+    }
     if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       res.status(400).json({ error: 'Please provide a valid email address.' });
       return;
@@ -277,16 +528,127 @@ async function startServer() {
     }
 
     const chosenRole: UserRole = role === 'gatherer' ? 'gatherer' : 'citizen';
+    const verificationCode = generateOtpCode();
+    const { salt, hash } = hashTokenValue(verificationCode);
+    const verificationId = makeId('regv');
+    const now = Date.now();
+
+    db.pendingRegistrations = db.pendingRegistrations.filter(
+      (p) => p.email !== normalizedEmail && p.expiresAt > now
+    );
+
+    db.pendingRegistrations.push({
+      id: verificationId,
+      email: normalizedEmail,
+      displayName: displayName.trim(),
+      role: chosenRole,
+      passwordHash: hashPassword(password),
+      salt,
+      codeHash: hash,
+      attempts: 0,
+      expiresAt: now + 10 * 60 * 1000,
+      createdAt: new Date(now).toISOString(),
+    });
+    saveDb();
+
+    res.json({
+      verificationId,
+      maskedEmail: normalizedEmail.replace(/(^.).+(@.*$)/, '$1***$2'),
+      expiresInSeconds: 600,
+      previewDispatchCode: verificationCode,
+    });
+  });
+
+  // Step 1b of Registration: Resend email verification code (rate-limited)
+  app.post('/api/auth/register/resend', (req, res) => {
+    const { verificationId } = req.body ?? {};
+    if (typeof verificationId !== 'string' || !verificationId) {
+      res.status(400).json({ error: 'Verification ID is required.' });
+      return;
+    }
+
+    const db = getDb();
+    const pending = db.pendingRegistrations.find((p) => p.id === verificationId);
+    const now = Date.now();
+    if (!pending || pending.expiresAt <= now) {
+      res.status(401).json({ error: 'Verification session expired. Please submit your details again.' });
+      return;
+    }
+
+    const lastSentMs = new Date(pending.createdAt).getTime();
+    if (now - lastSentMs < 10_000) {
+      res.status(429).json({ error: 'Please wait a few seconds before requesting another code.' });
+      return;
+    }
+
+    const verificationCode = generateOtpCode();
+    const { salt, hash } = hashTokenValue(verificationCode);
+    pending.salt = salt;
+    pending.codeHash = hash;
+    pending.attempts = 0;
+    pending.expiresAt = now + 10 * 60 * 1000;
+    pending.createdAt = new Date(now).toISOString();
+    saveDb();
+
+    res.json({
+      verificationId: pending.id,
+      maskedEmail: pending.email.replace(/(^.).+(@.*$)/, '$1***$2'),
+      expiresInSeconds: 600,
+      previewDispatchCode: verificationCode,
+    });
+  });
+
+  // Step 2 of Registration: Verify email code, then create account
+  app.post('/api/auth/register/verify', (req, res) => {
+    const { verificationId, code } = req.body ?? {};
+    if (typeof verificationId !== 'string' || typeof code !== 'string') {
+      res.status(400).json({ error: 'Verification ID and 6-digit email code are required.' });
+      return;
+    }
+
+    const db = getDb();
+    const pending = db.pendingRegistrations.find((p) => p.id === verificationId);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      res.status(401).json({ error: 'Email verification code expired. Please request a new code.' });
+      return;
+    }
+
+    if (pending.attempts >= 5) {
+      db.pendingRegistrations = db.pendingRegistrations.filter((p) => p.id !== verificationId);
+      saveDb();
+      res.status(429).json({ error: 'Too many invalid attempts. Please restart registration.' });
+      return;
+    }
+
+    if (!verifyHashedTokenValue(code.trim(), pending.salt, pending.codeHash)) {
+      pending.attempts += 1;
+      saveDb();
+      res.status(401).json({
+        error: `Incorrect email verification code. ${5 - pending.attempts} attempt(s) remaining.`,
+      });
+      return;
+    }
+
+    if (db.users.some((u) => u.email === pending.email)) {
+      db.pendingRegistrations = db.pendingRegistrations.filter((p) => p.id !== verificationId);
+      saveDb();
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    db.pendingRegistrations = db.pendingRegistrations.filter((p) => p.id !== verificationId);
     const userId = makeId('usr');
     const handleSuffix = userId.slice(-4).toUpperCase();
 
     const newUser: StoredUser = {
       id: userId,
-      email: normalizedEmail,
-      displayName: displayName.trim(),
+      email: pending.email,
+      emailVerified: true,
+      authProvider: 'local',
+      displayName: pending.displayName,
       civicHandle: `Civic-${handleSuffix}`,
-      role: chosenRole,
-      passwordHash: hashPassword(password),
+      role: pending.role,
+      passwordHash: pending.passwordHash,
       totpEnabled: false,
       totpSecret: null,
       pendingTotpSecret: null,
@@ -295,13 +657,18 @@ async function startServer() {
       privacy: {
         usePseudonymousHandleInForums: false,
         hideEmailFromDirectory: true,
-        showGathererCredential: chosenRole === 'gatherer',
+        showGathererCredential: pending.role === 'gatherer',
       },
       securityEvents: [],
       createdAt: new Date().toISOString(),
     };
 
-    recordSecurityEvent(newUser, 'Account Created', `Registered as ${chosenRole}`, 'password');
+    recordSecurityEvent(
+      newUser,
+      'Email Verified & Account Created',
+      `Verified ${pending.email} and registered as ${pending.role}`,
+      'password'
+    );
     db.users.push(newUser);
     const { token, sessionId } = createUserSession(newUser, 'password', false);
     saveDb();
@@ -312,11 +679,310 @@ async function startServer() {
     });
   });
 
+  // Google & Apple Quick Login OAuth URL builder
+  app.get('/api/auth/oauth/:provider/url', (req, res) => {
+    const provider = req.params.provider;
+    if (provider !== 'google' && provider !== 'apple') {
+      res.status(400).json({ error: 'Unsupported OAuth provider.' });
+      return;
+    }
+
+    const baseUrl = getAppBaseUrl(req);
+    const callbackUrl = `${baseUrl}/api/auth/oauth/${provider}/callback`;
+    const chosenRole: UserRole = req.query.role === 'gatherer' ? 'gatherer' : 'citizen';
+
+    const db = getDb();
+    const now = Date.now();
+    db.oauthStates = db.oauthStates.filter((s) => s.expiresAt > now);
+
+    if (provider === 'google') {
+      const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+      if (!clientId || !clientSecret) {
+        res.status(503).json({
+          configured: false,
+          provider: 'google',
+          callbackUrl,
+          requiredEnvVars: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          error: 'Google OAuth credentials are not configured yet in Settings -> Secrets.',
+        });
+        return;
+      }
+
+      const state = crypto.randomBytes(20).toString('hex');
+      const nonce = crypto.randomBytes(16).toString('hex');
+      db.oauthStates.push({
+        state,
+        provider: 'google',
+        nonce,
+        role: chosenRole,
+        expiresAt: now + 10 * 60 * 1000,
+      });
+      saveDb();
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: callbackUrl,
+        response_type: 'code',
+        scope: 'openid email profile',
+        state,
+        prompt: 'select_account',
+      });
+      res.json({
+        configured: true,
+        url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+        callbackUrl,
+      });
+      return;
+    }
+
+    const appleClientId = process.env.APPLE_CLIENT_ID?.trim();
+    if (!appleClientId) {
+      res.status(503).json({
+        configured: false,
+        provider: 'apple',
+        callbackUrl,
+        requiredEnvVars: ['APPLE_CLIENT_ID'],
+        error: 'Apple Sign-In Services ID (APPLE_CLIENT_ID) is not configured yet in Settings -> Secrets.',
+      });
+      return;
+    }
+
+    const state = crypto.randomBytes(20).toString('hex');
+    const nonce = crypto.randomBytes(16).toString('hex');
+    db.oauthStates.push({
+      state,
+      provider: 'apple',
+      nonce,
+      role: chosenRole,
+      expiresAt: now + 10 * 60 * 1000,
+    });
+    saveDb();
+
+    const params = new URLSearchParams({
+      client_id: appleClientId,
+      redirect_uri: callbackUrl,
+      response_type: 'code id_token',
+      response_mode: 'form_post',
+      scope: 'name email',
+      state,
+      nonce,
+    });
+    res.json({
+      configured: true,
+      url: `https://appleid.apple.com/auth/authorize?${params.toString()}`,
+      callbackUrl,
+    });
+  });
+
+  // Google OAuth Callback
+  app.get(['/api/auth/oauth/google/callback', '/api/auth/oauth/google/callback/'], async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const errParam = typeof req.query.error === 'string' ? req.query.error : '';
+
+    if (errParam) {
+      res.send(renderOAuthCallbackHtml({ type: 'KYR_OAUTH_ERROR', error: `Google sign-in cancelled: ${errParam}` }, 'Google Sign-In Cancelled'));
+      return;
+    }
+
+    const db = getDb();
+    const stateRecord = db.oauthStates.find(
+      (s) => s.state === state && s.provider === 'google' && s.expiresAt > Date.now()
+    );
+    if (!stateRecord || !code) {
+      res.status(400).send(renderOAuthCallbackHtml({ type: 'KYR_OAUTH_ERROR', error: 'Invalid or expired Google OAuth state.' }, 'OAuth State Error'));
+      return;
+    }
+    db.oauthStates = db.oauthStates.filter((s) => s.state !== state);
+
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+    const redirectUri = `${getAppBaseUrl(req)}/api/auth/oauth/google/callback`;
+
+    try {
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
+      if (!tokenRes.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error || 'Failed to exchange Google authorization code.');
+      }
+
+      const profileRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const profile = (await profileRes.json()) as {
+        email?: string;
+        email_verified?: boolean;
+        name?: string;
+      };
+      if (!profileRes.ok || !profile.email || !profile.email_verified) {
+        throw new Error('Google account email could not be verified.');
+      }
+
+      const user = findOrCreateOAuthUser(
+        profile.email,
+        profile.name || profile.email.split('@')[0],
+        'google',
+        stateRecord.role
+      );
+      const exchangeCode = crypto.randomBytes(24).toString('hex');
+      db.oauthExchangeCodes = db.oauthExchangeCodes.filter((c) => c.expiresAt > Date.now());
+      db.oauthExchangeCodes.push({
+        code: exchangeCode,
+        userId: user.id,
+        provider: 'google',
+        expiresAt: Date.now() + 60 * 1000,
+      });
+      saveDb();
+
+      res.send(
+        renderOAuthCallbackHtml(
+          { type: 'KYR_OAUTH_SUCCESS', exchangeCode, provider: 'google' },
+          'Google Sign-In Complete'
+        )
+      );
+    } catch (err) {
+      res.status(400).send(
+        renderOAuthCallbackHtml(
+          {
+            type: 'KYR_OAUTH_ERROR',
+            error: err instanceof Error ? err.message : 'Google authentication failed.',
+          },
+          'Google Sign-In Failed'
+        )
+      );
+    }
+  });
+
+  // Apple OAuth Callback (response_mode=form_post)
+  app.post(['/api/auth/oauth/apple/callback', '/api/auth/oauth/apple/callback/'], async (req, res) => {
+    const state = typeof req.body?.state === 'string' ? req.body.state : '';
+    const idToken = typeof req.body?.id_token === 'string' ? req.body.id_token : '';
+    const errParam = typeof req.body?.error === 'string' ? req.body.error : '';
+
+    if (errParam) {
+      res.send(renderOAuthCallbackHtml({ type: 'KYR_OAUTH_ERROR', error: `Apple sign-in cancelled: ${errParam}` }, 'Apple Sign-In Cancelled'));
+      return;
+    }
+
+    const db = getDb();
+    const stateRecord = db.oauthStates.find(
+      (s) => s.state === state && s.provider === 'apple' && s.expiresAt > Date.now()
+    );
+    if (!stateRecord || !idToken) {
+      res.status(400).send(renderOAuthCallbackHtml({ type: 'KYR_OAUTH_ERROR', error: 'Invalid or expired Apple OAuth state.' }, 'OAuth State Error'));
+      return;
+    }
+    db.oauthStates = db.oauthStates.filter((s) => s.state !== state);
+
+    const appleClientId = process.env.APPLE_CLIENT_ID?.trim() || '';
+    try {
+      const verified = await verifyAppleIdToken(idToken, stateRecord.nonce, appleClientId);
+      if (!verified.emailVerified) {
+        throw new Error('Apple account email is not verified.');
+      }
+
+      let fullName = verified.email.split('@')[0];
+      if (typeof req.body?.user === 'string') {
+        try {
+          const parsedUser = JSON.parse(req.body.user) as {
+            name?: { firstName?: string; lastName?: string };
+          };
+          const combined = [parsedUser.name?.firstName, parsedUser.name?.lastName]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          if (combined) fullName = combined;
+        } catch {
+          // ignore malformed optional user JSON
+        }
+      }
+
+      const user = findOrCreateOAuthUser(verified.email, fullName, 'apple', stateRecord.role);
+      const exchangeCode = crypto.randomBytes(24).toString('hex');
+      db.oauthExchangeCodes = db.oauthExchangeCodes.filter((c) => c.expiresAt > Date.now());
+      db.oauthExchangeCodes.push({
+        code: exchangeCode,
+        userId: user.id,
+        provider: 'apple',
+        expiresAt: Date.now() + 60 * 1000,
+      });
+      saveDb();
+
+      res.send(
+        renderOAuthCallbackHtml(
+          { type: 'KYR_OAUTH_SUCCESS', exchangeCode, provider: 'apple' },
+          'Apple Sign-In Complete'
+        )
+      );
+    } catch (err) {
+      res.status(400).send(
+        renderOAuthCallbackHtml(
+          {
+            type: 'KYR_OAUTH_ERROR',
+            error: err instanceof Error ? err.message : 'Apple authentication failed.',
+          },
+          'Apple Sign-In Failed'
+        )
+      );
+    }
+  });
+
+  // Exchange single-use OAuth popup code for Bearer token
+  app.post('/api/auth/oauth/exchange', (req, res) => {
+    const { exchangeCode } = req.body ?? {};
+    if (typeof exchangeCode !== 'string' || !exchangeCode) {
+      res.status(400).json({ error: 'Exchange code is required.' });
+      return;
+    }
+
+    const db = getDb();
+    const record = db.oauthExchangeCodes.find(
+      (c) => c.code === exchangeCode && c.expiresAt > Date.now()
+    );
+    if (!record) {
+      res.status(401).json({ error: 'OAuth exchange code expired or already used.' });
+      return;
+    }
+
+    db.oauthExchangeCodes = db.oauthExchangeCodes.filter((c) => c.code !== exchangeCode);
+    const user = db.users.find((u) => u.id === record.userId);
+    if (!user) {
+      saveDb();
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+
+    const { token, sessionId } = createUserSession(user, record.provider, true);
+    saveDb();
+
+    res.json({
+      token,
+      user: toUserProfileView(user, sessionId),
+    });
+  });
+
   // Password Sign In (triggers 2FA challenge if enabled)
   app.post('/api/auth/login', (req, res) => {
-    const { email, password } = req.body ?? {};
+    const { email, password, captchaId, captchaAnswer } = req.body ?? {};
     if (typeof email !== 'string' || typeof password !== 'string') {
       res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const captchaCheck = verifyAndConsumeCaptcha(captchaId, captchaAnswer);
+    if (!captchaCheck.ok) {
+      res.status(400).json({ error: captchaCheck.error });
       return;
     }
 
@@ -411,21 +1077,36 @@ async function startServer() {
 
   // Request 6-digit OTP Code (login or step-up)
   app.post('/api/auth/otp/request', (req, res) => {
-    const { email, purpose } = req.body ?? {};
+    const { email, purpose, captchaId, captchaAnswer } = req.body ?? {};
     if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       res.status(400).json({ error: 'Enter a valid registered email address.' });
       return;
     }
 
-    const db = getDb();
     const normalizedEmail = email.trim().toLowerCase();
+    const otpPurpose = purpose === 'step_up' ? 'step_up' : 'login';
+
+    if (otpPurpose === 'step_up') {
+      const authedUser = getAuthenticatedUser(req);
+      if (!authedUser || authedUser.email !== normalizedEmail) {
+        res.status(401).json({ error: 'Active session required for step-up OTP.' });
+        return;
+      }
+    } else {
+      const captchaCheck = verifyAndConsumeCaptcha(captchaId, captchaAnswer);
+      if (!captchaCheck.ok) {
+        res.status(400).json({ error: captchaCheck.error });
+        return;
+      }
+    }
+
+    const db = getDb();
     const user = db.users.find((u) => u.email === normalizedEmail);
     if (!user) {
       res.status(404).json({ error: 'No KnowYourRep account is registered with that email yet.' });
       return;
     }
 
-    const otpPurpose = purpose === 'step_up' ? 'step_up' : 'login';
     const otpCode = generateOtpCode();
     const { salt, hash } = hashTokenValue(otpCode);
     const challengeId = makeId('otp');

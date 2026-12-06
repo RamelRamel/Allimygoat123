@@ -1075,5 +1075,9 @@
   "users": [],
   "sessions": [],
   "otpChallenges": [],
-  "webauthnChallenges": []
+  "webauthnChallenges": [],
+  "pendingRegistrations": [],
+  "oauthStates": [],
+  "oauthExchangeCodes": [],
+  "captchaChallenges": []
 }

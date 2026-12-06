@@ -15,15 +15,32 @@ interface AuthContextValue {
   apiFetch: <T = unknown>(url: string, init?: RequestInit) => Promise<T>;
   loginWithPassword: (
     email: string,
-    password: string
+    password: string,
+    captchaId: string,
+    captchaAnswer: string
   ) => Promise<{ mfaRequired: boolean; mfaChallengeToken?: string }>;
   complete2faLogin: (mfaChallengeToken: string, code: string) => Promise<void>;
-  registerAccount: (
+  requestRegistrationVerification: (
     email: string,
     password: string,
     displayName: string,
-    role: UserRole
-  ) => Promise<void>;
+    role: UserRole,
+    captchaId: string,
+    captchaAnswer: string
+  ) => Promise<{
+    verificationId: string;
+    maskedEmail: string;
+    expiresInSeconds: number;
+    previewDispatchCode: string;
+  }>;
+  resendRegistrationVerification: (verificationId: string) => Promise<{
+    verificationId: string;
+    maskedEmail: string;
+    expiresInSeconds: number;
+    previewDispatchCode: string;
+  }>;
+  verifyRegistrationEmail: (verificationId: string, code: string) => Promise<void>;
+  completeOAuthExchange: (exchangeCode: string) => Promise<void>;
   loginWithOtp: (challengeId: string, code: string) => Promise<void>;
   loginWithPasskey: (email?: string) => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -68,24 +85,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [token]
   );
 
-  const loginWithPassword = useCallback(async (email: string, password: string) => {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Sign in failed.');
-    }
-    if (data.mfaRequired) {
-      return { mfaRequired: true, mfaChallengeToken: data.mfaChallengeToken as string };
-    }
-    setToken(data.token);
-    setUser(data.user);
-    setAuthModalOpen(false);
-    return { mfaRequired: false };
-  }, []);
+  const loginWithPassword = useCallback(
+    async (email: string, password: string, captchaId: string, captchaAnswer: string) => {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, captchaId, captchaAnswer }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Sign in failed.');
+      }
+      if (data.mfaRequired) {
+        return { mfaRequired: true, mfaChallengeToken: data.mfaChallengeToken as string };
+      }
+      setToken(data.token);
+      setUser(data.user);
+      setAuthModalOpen(false);
+      return { mfaRequired: false };
+    },
+    []
+  );
 
   const complete2faLogin = useCallback(async (mfaChallengeToken: string, code: string) => {
     const res = await fetch('/api/auth/login/2fa', {
@@ -102,16 +122,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthModalOpen(false);
   }, []);
 
-  const registerAccount = useCallback(
-    async (email: string, password: string, displayName: string, role: UserRole) => {
-      const res = await fetch('/api/auth/register', {
+  const requestRegistrationVerification = useCallback(
+    async (
+      email: string,
+      password: string,
+      displayName: string,
+      role: UserRole,
+      captchaId: string,
+      captchaAnswer: string
+    ) => {
+      const res = await fetch('/api/auth/register/request-verification', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, displayName, role }),
+        body: JSON.stringify({ email, password, displayName, role, captchaId, captchaAnswer }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Registration failed.');
+        throw new Error(data.error || 'Unable to send email verification code.');
+      }
+      return data as {
+        verificationId: string;
+        maskedEmail: string;
+        expiresInSeconds: number;
+        previewDispatchCode: string;
+      };
+    },
+    []
+  );
+
+  const resendRegistrationVerification = useCallback(async (verificationId: string) => {
+    const res = await fetch('/api/auth/register/resend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verificationId }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to resend verification code.');
+    }
+    return data as {
+      verificationId: string;
+      maskedEmail: string;
+      expiresInSeconds: number;
+      previewDispatchCode: string;
+    };
+  }, []);
+
+  const verifyRegistrationEmail = useCallback(
+    async (verificationId: string, code: string) => {
+      const res = await fetch('/api/auth/register/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verificationId, code }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Email verification failed.');
       }
       setToken(data.token);
       setUser(data.user);
@@ -119,6 +185,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     []
   );
+
+  const completeOAuthExchange = useCallback(async (exchangeCode: string) => {
+    const res = await fetch('/api/auth/oauth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exchangeCode }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'OAuth sign-in exchange failed.');
+    }
+    setToken(data.token);
+    setUser(data.user);
+    setAuthModalOpen(false);
+  }, []);
 
   const loginWithOtp = useCallback(async (challengeId: string, code: string) => {
     const res = await fetch('/api/auth/otp/verify', {
@@ -190,7 +271,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         apiFetch,
         loginWithPassword,
         complete2faLogin,
-        registerAccount,
+        requestRegistrationVerification,
+        resendRegistrationVerification,
+        verifyRegistrationEmail,
+        completeOAuthExchange,
         loginWithOtp,
         loginWithPasskey,
         refreshProfile,

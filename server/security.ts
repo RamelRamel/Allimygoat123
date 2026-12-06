@@ -223,3 +223,67 @@ export function sanitizeHttpUrl(rawUrl: string): string | null {
     return null;
   }
 }
+
+const CAPTCHA_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateCaptchaChallenge(): { code: string; svgMarkup: string } {
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += CAPTCHA_ALPHABET[crypto.randomInt(0, CAPTCHA_ALPHABET.length)];
+  }
+
+  const width = 220;
+  const height = 64;
+
+  const noiseLines: string[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const x1 = crypto.randomInt(0, 40);
+    const y1 = crypto.randomInt(8, height - 8);
+    const cx1 = crypto.randomInt(50, 110);
+    const cy1 = crypto.randomInt(4, height - 4);
+    const cx2 = crypto.randomInt(115, 175);
+    const cy2 = crypto.randomInt(4, height - 4);
+    const x2 = crypto.randomInt(width - 40, width);
+    const y2 = crypto.randomInt(8, height - 8);
+    const opacity = (0.35 + crypto.randomInt(0, 25) / 100).toFixed(2);
+    noiseLines.push(
+      `<path d="M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}" fill="none" stroke="#64748B" stroke-width="1.3" opacity="${opacity}" />`
+    );
+  }
+
+  const noiseDots: string[] = [];
+  for (let i = 0; i < 24; i += 1) {
+    const cx = crypto.randomInt(6, width - 6);
+    const cy = crypto.randomInt(6, height - 6);
+    const r = (1 + crypto.randomInt(0, 12) / 10).toFixed(1);
+    const fill = i % 2 === 0 ? '#94A3B8' : '#CBD5E1';
+    noiseDots.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}" />`);
+  }
+
+  const glyphs: string[] = [];
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i];
+    const x = 22 + i * 31 + crypto.randomInt(-3, 4);
+    const y = 41 + crypto.randomInt(-6, 7);
+    const rot = crypto.randomInt(-18, 19);
+    const fontSize = crypto.randomInt(26, 31);
+    const fill = i % 2 === 0 ? '#0B1F3A' : '#163864';
+    glyphs.push(
+      `<text x="${x}" y="${y}" transform="rotate(${rot} ${x} ${y})" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="${fontSize}" font-weight="700" fill="${fill}" letter-spacing="1">${ch}</text>`
+    );
+  }
+
+  const svgMarkup = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Security verification code">`,
+    `<rect width="${width}" height="${height}" fill="#F8FAFC" />`,
+    `<line x1="0" y1="22" x2="${width}" y2="22" stroke="#E2E8F0" stroke-width="1" />`,
+    `<line x1="0" y1="44" x2="${width}" y2="44" stroke="#E2E8F0" stroke-width="1" />`,
+    ...noiseDots,
+    ...noiseLines,
+    ...glyphs,
+    `</svg>`,
+  ].join('');
+
+  return { code, svgMarkup };
+}
+

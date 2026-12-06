@@ -35,7 +35,7 @@ export interface StoredOtpChallenge {
 export interface StoredSession {
   id: string;
   userId: string;
-  authMethod: 'password' | 'password+2fa' | 'otp' | 'passkey';
+  authMethod: 'password' | 'password+2fa' | 'otp' | 'passkey' | 'google' | 'apple';
   mfaVerified: boolean;
   createdAt: string;
   lastActiveAt: string;
@@ -53,6 +53,8 @@ export interface StoredSecurityEvent {
 export interface StoredUser {
   id: string;
   email: string;
+  emailVerified?: boolean;
+  authProvider?: 'local' | 'google' | 'apple';
   displayName: string;
   civicHandle: string;
   role: UserRole;
@@ -71,10 +73,46 @@ export interface StoredUser {
   createdAt: string;
 }
 
+export interface PendingRegistration {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  passwordHash: string;
+  salt: string;
+  codeHash: string;
+  attempts: number;
+  expiresAt: number;
+  createdAt: string;
+}
+
+export interface OAuthStateRecord {
+  state: string;
+  provider: 'google' | 'apple';
+  nonce: string;
+  role: UserRole;
+  expiresAt: number;
+}
+
+export interface OAuthExchangeRecord {
+  code: string;
+  userId: string;
+  provider: 'google' | 'apple';
+  expiresAt: number;
+}
+
 export interface WebAuthnChallengeRecord {
   challenge: string;
   userId?: string;
   purpose: 'register' | 'login';
+  expiresAt: number;
+}
+
+export interface StoredCaptchaChallenge {
+  id: string;
+  salt: string;
+  hash: string;
+  svgMarkup: string;
   expiresAt: number;
 }
 
@@ -89,7 +127,11 @@ export interface CivicDatabase {
   users: StoredUser[];
   sessions: StoredSession[];
   otpChallenges: StoredOtpChallenge[];
+  pendingRegistrations: PendingRegistration[];
+  oauthStates: OAuthStateRecord[];
+  oauthExchangeCodes: OAuthExchangeRecord[];
   webauthnChallenges: WebAuthnChallengeRecord[];
+  captchaChallenges: StoredCaptchaChallenge[];
 }
 
 const CURRENT_SEED_VERSION = 2;
@@ -1234,7 +1276,11 @@ function buildInitialSeed(): CivicDatabase {
     users: [],
     sessions: [],
     otpChallenges: [],
+    pendingRegistrations: [],
+    oauthStates: [],
+    oauthExchangeCodes: [],
     webauthnChallenges: [],
+    captchaChallenges: [],
   };
 }
 
@@ -1259,11 +1305,19 @@ export function getDb(): CivicDatabase {
             users: parsed.users || [],
             sessions: parsed.sessions || [],
             otpChallenges: parsed.otpChallenges || [],
+            pendingRegistrations: parsed.pendingRegistrations || [],
+            oauthStates: parsed.oauthStates || [],
+            oauthExchangeCodes: parsed.oauthExchangeCodes || [],
             webauthnChallenges: parsed.webauthnChallenges || [],
+            captchaChallenges: parsed.captchaChallenges || [],
           };
           saveDb();
           return cachedDb;
         }
+        parsed.pendingRegistrations = parsed.pendingRegistrations || [];
+        parsed.oauthStates = parsed.oauthStates || [];
+        parsed.oauthExchangeCodes = parsed.oauthExchangeCodes || [];
+        parsed.captchaChallenges = parsed.captchaChallenges || [];
         cachedDb = parsed;
         return cachedDb;
       }
