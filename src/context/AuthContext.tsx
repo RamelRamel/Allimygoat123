@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useState } from 'react';
 import { startAuthentication } from '@simplewebauthn/browser';
+import { signOutFirebaseClient } from '../lib/firebaseAuth';
 import type { UserProfileView, UserRole } from '../types/civic';
 
 export type AuthModalTab = 'signin' | 'register' | 'otp' | 'passkey';
@@ -41,6 +42,12 @@ interface AuthContextValue {
   }>;
   verifyRegistrationEmail: (verificationId: string, code: string) => Promise<void>;
   completeOAuthExchange: (exchangeCode: string) => Promise<void>;
+  completeFirebaseOAuth: (
+    idToken: string,
+    provider: 'google' | 'apple',
+    role: UserRole,
+    displayName?: string
+  ) => Promise<void>;
   loginWithOtp: (challengeId: string, code: string) => Promise<void>;
   loginWithPasskey: (email?: string) => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -201,6 +208,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthModalOpen(false);
   }, []);
 
+  const completeFirebaseOAuth = useCallback(
+    async (
+      idToken: string,
+      provider: 'google' | 'apple',
+      role: UserRole,
+      displayName?: string
+    ) => {
+      const res = await fetch('/api/auth/oauth/firebase', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken, provider, role, displayName }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Quick sign-in verification failed.');
+      }
+      setToken(data.token);
+      setUser(data.user);
+      setAuthModalOpen(false);
+    },
+    []
+  );
+
   const loginWithOtp = useCallback(async (challengeId: string, code: string) => {
     const res = await fetch('/api/auth/otp/verify', {
       method: 'POST',
@@ -254,6 +284,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
+    await signOutFirebaseClient();
     setToken(null);
     setUser(null);
   }, [token]);
@@ -275,6 +306,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         resendRegistrationVerification,
         verifyRegistrationEmail,
         completeOAuthExchange,
+        completeFirebaseOAuth,
         loginWithOtp,
         loginWithPasskey,
         refreshProfile,

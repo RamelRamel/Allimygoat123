@@ -1,7 +1,15 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
+import {
+  getApp as getAdminApp,
+  getApps as getAdminApps,
+  initializeApp as initializeAdminApp,
+  type App as FirebaseAdminApp,
+} from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -59,6 +67,25 @@ const VALID_DOC_TYPES: VerifiedSourceRecord['documentType'][] = [
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
   authSessionId?: string;
+}
+
+function getFirebaseConfigProjectId(): string | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+    const projectId = raw?.projectId?.trim();
+    if (!projectId || projectId === 'remixed-project-id') return null;
+    return projectId;
+  } catch {
+    return null;
+  }
+}
+
+function getFirebaseAdminApp(): FirebaseAdminApp | null {
+  const projectId = getFirebaseConfigProjectId();
+  if (!projectId) return null;
+  return getAdminApps().length ? getAdminApp() : initializeAdminApp({ projectId });
 }
 
 function recordSecurityEvent(user: StoredUser, eventType: string, detail: string, method: string): void {
@@ -679,7 +706,7 @@ async function startServer() {
     });
   });
 
-  // Google & Apple Quick Login OAuth URL builder
+  // Google & Apple Quick Login OAuth URL / mode builder
   app.get('/api/auth/oauth/:provider/url', (req, res) => {
     const provider = req.params.provider;
     if (provider !== 'google' && provider !== 'apple') {
@@ -690,6 +717,7 @@ async function startServer() {
     const baseUrl = getAppBaseUrl(req);
     const callbackUrl = `${baseUrl}/api/auth/oauth/${provider}/callback`;
     const chosenRole: UserRole = req.query.role === 'gatherer' ? 'gatherer' : 'citizen';
+    const firebaseProjectId = getFirebaseConfigProjectId();
 
     const db = getDb();
     const now = Date.now();
@@ -698,22 +726,61 @@ async function startServer() {
     if (provider === 'google') {
       const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
       const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-      if (!clientId || !clientSecret) {
-        res.status(503).json({
-          configured: false,
+      if (clientId && clientSecret) {
+        const state = crypto.randomBytes(20).toString('hex');
+        const nonce = crypto.randomBytes(16).toString('hex');
+        db.oauthStates.push({
+          state,
           provider: 'google',
+          nonce,
+          role: chosenRole,
+          expiresAt: now + 10 * 60 * 1000,
+        });
+        saveDb();
+
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: callbackUrl,
+          response_type: 'code',
+          scope: 'openid email profile',
+          state,
+          prompt: 'select_account',
+        });
+        res.json({
+          configured: true,
+          mode: 'direct',
+          url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
           callbackUrl,
-          requiredEnvVars: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
-          error: 'Google OAuth credentials are not configured yet in Settings -> Secrets.',
         });
         return;
       }
 
+      if (firebaseProjectId) {
+        res.json({
+          configured: true,
+          mode: 'firebase',
+          projectId: firebaseProjectId,
+        });
+        return;
+      }
+
+      res.json({
+        configured: false,
+        provider: 'google',
+        callbackUrl,
+        requiredEnvVars: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+        error: 'Google OAuth credentials are not configured yet in Settings -> Secrets.',
+      });
+      return;
+    }
+
+    const appleClientId = process.env.APPLE_CLIENT_ID?.trim();
+    if (appleClientId) {
       const state = crypto.randomBytes(20).toString('hex');
       const nonce = crypto.randomBytes(16).toString('hex');
       db.oauthStates.push({
         state,
-        provider: 'google',
+        provider: 'apple',
         nonce,
         role: chosenRole,
         expiresAt: now + 10 * 60 * 1000,
@@ -721,57 +788,41 @@ async function startServer() {
       saveDb();
 
       const params = new URLSearchParams({
-        client_id: clientId,
+        client_id: appleClientId,
         redirect_uri: callbackUrl,
-        response_type: 'code',
-        scope: 'openid email profile',
+        response_type: 'code id_token',
+        response_mode: 'form_post',
+        scope: 'name email',
         state,
-        prompt: 'select_account',
+        nonce,
       });
       res.json({
         configured: true,
-        url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+        mode: 'direct',
+        url: `https://appleid.apple.com/auth/authorize?${params.toString()}`,
         callbackUrl,
       });
       return;
     }
 
-    const appleClientId = process.env.APPLE_CLIENT_ID?.trim();
-    if (!appleClientId) {
-      res.status(503).json({
-        configured: false,
-        provider: 'apple',
-        callbackUrl,
-        requiredEnvVars: ['APPLE_CLIENT_ID'],
-        error: 'Apple Sign-In Services ID (APPLE_CLIENT_ID) is not configured yet in Settings -> Secrets.',
+    if (firebaseProjectId) {
+      res.json({
+        configured: true,
+        mode: 'firebase',
+        projectId: firebaseProjectId,
+        firebaseProvidersUrl: `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/providers`,
+        firebaseCallbackUrl: `https://${firebaseProjectId}.firebaseapp.com/__/auth/handler`,
+        directCallbackUrl: callbackUrl,
       });
       return;
     }
 
-    const state = crypto.randomBytes(20).toString('hex');
-    const nonce = crypto.randomBytes(16).toString('hex');
-    db.oauthStates.push({
-      state,
-      provider: 'apple',
-      nonce,
-      role: chosenRole,
-      expiresAt: now + 10 * 60 * 1000,
-    });
-    saveDb();
-
-    const params = new URLSearchParams({
-      client_id: appleClientId,
-      redirect_uri: callbackUrl,
-      response_type: 'code id_token',
-      response_mode: 'form_post',
-      scope: 'name email',
-      state,
-      nonce,
-    });
     res.json({
-      configured: true,
-      url: `https://appleid.apple.com/auth/authorize?${params.toString()}`,
+      configured: false,
+      provider: 'apple',
       callbackUrl,
+      requiredEnvVars: ['APPLE_CLIENT_ID'],
+      error: 'Apple Sign-In Services ID (APPLE_CLIENT_ID) is not configured yet in Settings -> Secrets.',
     });
   });
 
@@ -970,6 +1021,58 @@ async function startServer() {
       token,
       user: toUserProfileView(user, sessionId),
     });
+  });
+
+  // Verify Firebase Auth ID token (Google / Apple) and issue KnowYourRep Bearer session
+  app.post('/api/auth/oauth/firebase', async (req, res) => {
+    const { idToken, provider, role, displayName } = req.body ?? {};
+    if (typeof idToken !== 'string' || !idToken.trim()) {
+      res.status(400).json({ error: 'Firebase ID token is required.' });
+      return;
+    }
+    if (provider !== 'google' && provider !== 'apple') {
+      res.status(400).json({ error: 'Unsupported OAuth provider.' });
+      return;
+    }
+
+    const adminApp = getFirebaseAdminApp();
+    if (!adminApp) {
+      res.status(503).json({ error: 'Firebase Authentication is not provisioned yet.' });
+      return;
+    }
+
+    try {
+      const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken.trim());
+      const expectedSignInProvider = provider === 'google' ? 'google.com' : 'apple.com';
+      if (decoded.firebase?.sign_in_provider !== expectedSignInProvider) {
+        res.status(403).json({ error: 'Token sign-in provider does not match requested provider.' });
+        return;
+      }
+
+      if (!decoded.email || !decoded.email_verified) {
+        res.status(400).json({ error: 'Account email must be verified before signing in.' });
+        return;
+      }
+
+      const chosenRole: UserRole = role === 'gatherer' ? 'gatherer' : 'citizen';
+      const resolvedName =
+        (typeof decoded.name === 'string' && decoded.name.trim()) ||
+        (typeof displayName === 'string' && displayName.trim()) ||
+        decoded.email.split('@')[0];
+
+      const user = findOrCreateOAuthUser(decoded.email, resolvedName, provider, chosenRole);
+      const { token, sessionId } = createUserSession(user, provider, true);
+      saveDb();
+
+      res.json({
+        token,
+        user: toUserProfileView(user, sessionId),
+      });
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Unable to verify sign-in token.',
+      });
+    }
   });
 
   // Password Sign In (triggers 2FA challenge if enabled)
